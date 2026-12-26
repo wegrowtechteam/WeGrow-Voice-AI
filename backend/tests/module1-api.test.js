@@ -534,4 +534,68 @@ test('Module 1 Backend Integration Suite (wegrow_voice_ai_test)', async (t) => {
     assert.ok(rateLog);
     assert.equal(rateLog.status, 'failure');
   });
+
+  await t.test(
+    'Trust proxy (1 hop) isolates X-Forwarded-For client IPs without ERR_ERL_UNEXPECTED_X_FORWARDED_FOR',
+    async () => {
+      const app = createApp({ enableLoginRateLimit: true });
+      assert.equal(app.get('trust proxy'), 1);
+
+      const capturedConsoleMessages = [];
+      const origError = console.error;
+      const origWarn = console.warn;
+      console.error = (...args) => {
+        capturedConsoleMessages.push(args.map((a) => String(a?.stack || a)).join(' '));
+        return origError.apply(console, args);
+      };
+      console.warn = (...args) => {
+        capturedConsoleMessages.push(args.map((a) => String(a?.stack || a)).join(' '));
+        return origWarn.apply(console, args);
+      };
+
+      try {
+        // Exhaust rate limit (max=3) for client IP 203.0.113.10 behind 1 proxy hop
+        for (let i = 0; i < 3; i += 1) {
+          const failRes = await request(app)
+            .post('/api/auth/login')
+            .set('X-Auth-Client', 'bearer')
+            .set('X-Forwarded-For', '203.0.113.10')
+            .send({ email: ADMIN_EMAIL, password: 'wrong passphrase attempt' });
+          assert.equal(failRes.status, 401);
+        }
+
+        const blockedIpA = await request(app)
+          .post('/api/auth/login')
+          .set('X-Auth-Client', 'bearer')
+          .set('X-Forwarded-For', '203.0.113.10')
+          .send({ email: ADMIN_EMAIL, password: ADMIN_PASS });
+        assert.equal(blockedIpA.status, 429);
+
+        // Spoofing an extra leftmost IP while right-most hop remains 203.0.113.10 must STILL be blocked
+        const spoofedBypassAttempt = await request(app)
+          .post('/api/auth/login')
+          .set('X-Auth-Client', 'bearer')
+          .set('X-Forwarded-For', '192.0.2.99, 203.0.113.10')
+          .send({ email: ADMIN_EMAIL, password: ADMIN_PASS });
+        assert.equal(spoofedBypassAttempt.status, 429);
+
+        // A distinct client IP behind the proxy must NOT share 203.0.113.10's rate-limit bucket
+        const distinctIpB = await request(app)
+          .post('/api/auth/login')
+          .set('X-Auth-Client', 'bearer')
+          .set('X-Forwarded-For', '198.51.100.25')
+          .send({ email: ADMIN_EMAIL, password: ADMIN_PASS });
+        assert.equal(distinctIpB.status, 200);
+        assert.ok(distinctIpB.body.token);
+
+        const erlErrors = capturedConsoleMessages.filter((msg) =>
+          msg.includes('ERR_ERL_UNEXPECTED_X_FORWARDED_FOR')
+        );
+        assert.equal(erlErrors.length, 0);
+      } finally {
+        console.error = origError;
+        console.warn = origWarn;
+      }
+    }
+  );
 });

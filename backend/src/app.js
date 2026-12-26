@@ -23,6 +23,10 @@ const internalRoutes = require('./routes/internalRoutes');
 function createApp({ enableLoginRateLimit = true } = {}) {
   const app = express();
 
+  // Trust exactly one upstream reverse-proxy hop (e.g., Render load balancer) so
+  // req.ip and express-rate-limit identify clients safely without trusting arbitrary hops.
+  app.set('trust proxy', 1);
+
   app.use(helmet());
   app.use(validateOrigin);
   app.use(
